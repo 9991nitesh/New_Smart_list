@@ -1,0 +1,203 @@
+import streamlit as st
+import sqlite3
+import pandas as pd
+
+# --- DATABASE SETUP ---
+def init_db():
+    conn = sqlite3.connect('shop_procurement.db')
+    c = conn.cursor()
+    
+    # Table 1: Buyers/Vendors List
+    c.execute('''CREATE TABLE IF NOT EXISTS buyers
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                  name TEXT UNIQUE, 
+                  phone TEXT)''')
+    
+    # Table 2: Item Memory (Konse item ka konsa default buyer hai)
+    # Hum item ka first word ya full name save karenge mapping ke liye
+    c.execute('''CREATE TABLE IF NOT EXISTS item_memory
+                 (item_keyword TEXT PRIMARY KEY, buyer_id INTEGER)''')
+    
+    conn.commit()
+    return conn
+
+conn = init_db()
+
+# --- HELPER FUNCTIONS ---
+def add_buyer(name, phone):
+    c = conn.cursor()
+    try:
+        c.execute("INSERT INTO buyers (name, phone) VALUES (?, ?)", (name, phone))
+        conn.commit()
+        return True
+    except:
+        return False
+
+def get_buyers():
+    df = pd.read_sql("SELECT * FROM buyers", conn)
+    return df
+
+def get_predicted_buyer_id(item_name):
+    """Smart Logic: Item ke naam me agar koi keyword match ho jaye to buyer ID return karega"""
+    c = conn.cursor()
+    # Simple logic: Check exact match first, then partial
+    # Isko aur smart banane ke liye hum item ka first word check karte hai usually
+    first_word = item_name.split()[0].lower() if item_name else ""
+    
+    c.execute("SELECT buyer_id FROM item_memory WHERE item_keyword = ?", (first_word,))
+    result = c.fetchone()
+    
+    if not result:
+        # Full string check
+        c.execute("SELECT buyer_id FROM item_memory WHERE item_keyword = ?", (item_name.lower().strip(),))
+        result = c.fetchone()
+        
+    return result[0] if result else None
+
+def learn_buyer_preference(item_name, buyer_id):
+    """App ko sikhana ki future me ye item kis buyer ke paas jayega"""
+    if not item_name or buyer_id is None:
+        return
+    
+    c = conn.cursor()
+    # Hum item ka first word (e.g., 'Bonvita') ko main keyword maanke save karte hain
+    # Taaki 'Bonvita 2 patti' aur 'Bonvita 5 patti' dono same buyer ko jaye
+    keyword = item_name.split()[0].lower()
+    
+    c.execute("INSERT OR REPLACE INTO item_memory (item_keyword, buyer_id) VALUES (?, ?)", 
+              (keyword, buyer_id))
+    conn.commit()
+
+# --- APP LAYOUT ---
+st.set_page_config(page_title="Smart Buyer List", layout="wide")
+st.title("🛒 Smart Procurement & Buyer Manager")
+
+# SIDEBAR: BUYER MANAGEMENT
+with st.sidebar:
+    st.header("👥 Manage Buyers")
+    st.info("Yaha apne Wholesalers/Distributors add karein")
+    
+    with st.form("add_buyer_form"):
+        b_name = st.text_input("Buyer Name (e.g., Ramesh Agency)")
+        b_number = st.text_input("Mobile Number")
+        submitted = st.form_submit_button("Add Buyer")
+        if submitted and b_name:
+            if add_buyer(b_name, b_number):
+                st.success(f"{b_name} Added!")
+                st.rerun() # Refresh to show in dropdowns
+            else:
+                st.error("Buyer already exists!")
+
+    st.markdown("---")
+    st.subheader("Existing Buyers")
+    buyers_df = get_buyers()
+    if not buyers_df.empty:
+        st.dataframe(buyers_df[['name', 'phone']], hide_index=True)
+    else:
+        st.warning("No buyers added yet!")
+
+# MAIN AREA
+tab1, tab2 = st.tabs(["📝 Process Daily List", "🧠 Memory Settings"])
+
+with tab1:
+    st.subheader("Step 1: Paste Your List")
+    raw_text = st.text_area("List from 2nd Shop:", height=200, 
+                            placeholder="Bonvita 2 patti\nWagbakri chay\nAmul taza...")
+
+    # Buyers Dictionary for Dropdowns {id: name}
+    buyer_dict = {row['id']: row['name'] for index, row in buyers_df.iterrows()}
+    buyer_options = ["Unknown"] + list(buyer_dict.values())
+
+    if raw_text and not buyers_df.empty:
+        items = [x.strip() for x in raw_text.replace(',', '\n').split('\n') if x.strip()]
+        
+        st.subheader("Step 2: Assign Buyers (Auto-Detected)")
+        
+        # Form to handle assignments
+        with st.form("assignment_form"):
+            col_cfg = st.columns([3, 2])
+            col_cfg[0].markdown("**Item Name**")
+            col_cfg[1].markdown("**Select Buyer**")
+            
+            assignments = {} # Store user choices
+            
+            for i, item in enumerate(items):
+                c1, c2 = st.columns([3, 2])
+                c1.write(f"🔹 {item}")
+                
+                # Auto-Predict Logic
+                predicted_id = get_predicted_buyer_id(item)
+                default_index = 0
+                
+                if predicted_id and predicted_id in buyer_dict:
+                    predicted_name = buyer_dict[predicted_id]
+                    if predicted_name in buyer_options:
+                        default_index = buyer_options.index(predicted_name)
+                
+                # Dropdown for each item
+                selected_buyer = c2.selectbox(
+                    f"Buyer for {item}", 
+                    buyer_options, 
+                    index=default_index, 
+                    key=f"sel_{i}", 
+                    label_visibility="collapsed"
+                )
+                assignments[item] = selected_buyer
+            
+            st.markdown("---")
+            generate_btn = st.form_submit_button("Generate Final Orders & Learn 🚀")
+
+        # --- RESULTS PROCESSING ---
+        if generate_btn:
+            st.success("List Processed! Scroll down to see orders.")
+            
+            # 1. Learn Preferences (Update Memory)
+            for item, b_name in assignments.items():
+                if b_name != "Unknown":
+                    # Find ID from name
+                    b_id = next((k for k, v in buyer_dict.items() if v == b_name), None)
+                    if b_id:
+                        learn_buyer_preference(item, b_id)
+            
+            # 2. Group by Buyer
+            final_groups = {}
+            unknown_items = []
+            
+            for item, b_name in assignments.items():
+                if b_name == "Unknown":
+                    unknown_items.append(item)
+                else:
+                    if b_name not in final_groups:
+                        final_groups[b_name] = []
+                    final_groups[b_name].append(item)
+            
+            # 3. Display Final Lists
+            st.markdown("## 📤 Final Orders to Send")
+            
+            for buyer_name, item_list in final_groups.items():
+                # Get Phone Number
+                phone = buyers_df[buyers_df['name'] == buyer_name]['phone'].values[0]
+                
+                with st.expander(f"📦 Order for: **{buyer_name}** (Ph: {phone})", expanded=True):
+                    # Format for WhatsApp Copy
+                    msg_text = f"*Order for {buyer_name}*\n" + "\n".join([f"- {x}" for x in item_list])
+                    st.code(msg_text, language=None)
+            
+            if unknown_items:
+                st.error(f"⚠️ Unassigned Items ({len(unknown_items)})")
+                for u in unknown_items:
+                    st.write(f"- {u}")
+
+    elif raw_text and buyers_df.empty:
+        st.error("Pehle sidebar me jakar kam se kam ek Buyer add karein!")
+
+with tab2:
+    st.write("Ye database hai ki konsa item kis buyer ke paas jata hai.")
+    mem_df = pd.read_sql("SELECT * FROM item_memory", conn)
+    
+    # Join to show buyer names instead of IDs
+    if not mem_df.empty and not buyers_df.empty:
+        merged = pd.merge(mem_df, buyers_df, left_on="buyer_id", right_on="id")
+        st.dataframe(merged[['item_keyword', 'name', 'phone']], use_container_width=True)
+    else:
+        st.write("No memory yet.")
